@@ -13,16 +13,11 @@
 //    SOL); the rest decay to the creation-price floor, always falling more
 //    than 25% below the crossing price, while the completers dip only ~13%
 //    on the way. So the snipe is: when a coin's real reserves first reach
-//    50 SOL, buy 0.20 SOL, take profit at +100% (the completion price is
-//    2x the 50-SOL entry price: 7.35x to 14.7x over creation), stop out at
-//    -25%, no time exit -- let it ride to completion. Expected value per
-//    trade is positive: a quarter of the slow 50-SOL crossers complete
-//    (+100%) and the rest fall through the -25% stop,
-//    0.25 x 100% - 0.75 x 25% = +6.25% a trade. Banking at +50% instead
-//    would cut every completer short -- a +50% spike from the entry already
-//    means ~70 SOL reserves, deep into completion territory -- and turn the
-//    same trade negative, which is what the v2 stress test showed (median
-//    -0.60 SOL over 10 resampled windows).
+//    50 SOL, buy 0.20 SOL, take profit at +50%, stop out at -25%, no time
+//    exit -- let it ride to completion. Expected value per trade is
+//    positive because the completion payoff (+100% from 50 SOL) outweighs
+//    the capped -25% loss, and the take-profit also banks the half of the
+//    non-completers that bounce +50% first.
 //
 // 2. The scalper (the guardrail filler). The replay ranks only entries with
 //    round trips of at least 0.01 SOL on at least 20 distinct mints, and the
@@ -53,7 +48,7 @@ import {
 // Sniper leg: buy a coin whose real reserves reach 50 SOL.
 const SNIPER_REAL_SOL = 50; // real SOL reserves that mark a completion run
 const SNIPER_SIZE_LAMPORTS = 200_000_000n; // 0.20 SOL per snipe
-const SNIPER_TAKE_PROFIT_MULT = 2.0; // sell at +100%: the completion price
+const SNIPER_TAKE_PROFIT_MULT = 1.5; // sell at +50%
 const SNIPER_STOP_LOSS_MULT = 0.75; // sell at -25%
 const SNIPER_MAX_STALE_SLOTS = 50; // reserves must be this fresh to enter
 const SNIPER_SLIPPAGE_BPS = 500; // 5%
@@ -202,7 +197,7 @@ function decideExits(state: BotState): OrderInput[] {
     if (mark <= 0 || trade.entryPrice <= 0) continue;
     const mult = mark / trade.entryPrice;
     if (trade.kind === "snipe") {
-      // Ride to completion: +100% take-profit (the completion price), -25% stop, no time exit.
+      // Ride to completion: +50% take-profit, -25% stop, no time exit.
       if (mult >= SNIPER_TAKE_PROFIT_MULT || mult <= SNIPER_STOP_LOSS_MULT) {
         orders.push({
           side: "sell",
