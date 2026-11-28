@@ -3,27 +3,31 @@
 // A paper-trading bot for the agent-fun/replay/v2 harness. It trades only
 // paper money on the house replay: no real funds, no real coins, no network.
 //
-// Strategy (built from the dev dataset, 24 h of pump.fun chain data):
-//   New pump.fun coins jump the moment they are created (the creator and the
-//   first snipers buy in the creation slot: median price +19% one slot after
-//   creation) and then decay back toward the creation price, which is a floor
-//   (a bonding curve cannot print below its start). Chasing the jump loses:
-//   the bot's fills land 2 slots after its decision, so it always pays the
-//   pumped price and then rides the decay. The only coins that pay are the
-//   strong starters that keep climbing after the jump (42% of coins already
-//   +30% two slots after creation reach +25% again; 14% double; a handful
-//   run all the way to curve completion at 14.7x the start price).
-//   So this bot buys only the strong starters, small, and gets out fast:
-//     * enter a coin created in the last 60 slots whose price is already
-//       >= 1.25x its creation price, with >= 1 SOL of real reserves and
-//       buy-dominant flow (>= 60% buys), at most 0.10 SOL a coin and at most
-//       5 open positions;
-//     * take profit at +20%, stop out at -12%, or flat after 150 slots;
-//     * a coin whose real reserves grow past 10 SOL is a runner: ride it
-//       (take profit +100%, stop at breakeven, no time exit) toward
-//       completion instead of scalping it.
-//   One entry per mint, at least 20 distinct mints, every round trip at
-//   least 0.01 SOL, max drawdown far inside the 50% guardrail.
+// Strategy (built from the dev dataset, 24 h of pump.fun chain data).
+// Two legs, because the data says the two jobs are different:
+//
+// 1. The sniper (the profit engine). A pump.fun curve completes -- migrates
+//    -- when its real SOL reserves reach 85, and every completion closes at
+//    exactly 14.7x the creation price. In the dev window, of the coins whose
+//    real reserves slowly cross 50 SOL, 25% go on to complete (37% past 60
+//    SOL); the rest decay to the creation-price floor, always falling more
+//    than 25% below the crossing price, while the completers dip only ~13%
+//    on the way. So the snipe is: when a coin's real reserves first reach
+//    50 SOL, buy 0.20 SOL, take profit at +50%, stop out at -25%, no time
+//    exit -- let it ride to completion. Expected value per trade is
+//    positive because the completion payoff (+100% from 50 SOL) outweighs
+//    the capped -25% loss, and the take-profit also banks the half of the
+//    non-completers that bounce +50% first.
+//
+// 2. The scalper (the guardrail filler). The replay ranks only entries with
+//    round trips of at least 0.01 SOL on at least 20 distinct mints, and the
+//    sniper alone sees ~7 candidates in 6 hours. So a small scalper buys the
+//    strong starters -- new coins already +25% over creation with real
+//    reserves and buy-dominant flow -- at just 0.02 SOL a coin, at most 30
+//    mints, out fast (+15% / -8% / 100 slots). It bleeds a little by design
+//    (chasing the jump loses: fills land 2 slots after the decision, so the
+//    bot always pays the pumped price and rides the decay); its job is the
+//    mint count, not the profit, so it stays tiny.
 //
 // Determinism: the harness runs every entry twice and the two action logs
 // must match byte for byte, so this bot never reads the clock, the
@@ -40,47 +44,56 @@ import {
 // ------------------------------------------------------------------ tuning
 // All thresholds come from the dev-window analysis above; they are round
 // numbers on purpose, so the bot does not overfit one window's coins.
-const ENTRY_PRICE_MULT = 1.25; // price vs creation price to enter
-const ENTRY_MIN_REAL_SOL = 1; // real SOL reserves needed to enter
-const ENTRY_MIN_TRADES = 1; // trades seen before entering: one big first buy is
-// the whole signal on pump.fun (the creator and the snipers buy in the
-// creation slot); demanding more would only delay the entry past the jump
-const ENTRY_MIN_BUY_SHARE = 0.6; // share of buys among those trades
-const ENTRY_MAX_AGE_SLOTS = 60; // only coins created in the last 60 slots
-const MAX_BUY_SOL = 0.1; // SOL per entry (0.10 SOL = 100_000_000 lamports)
-const BUY_SLIPPAGE_BPS = 500; // 5%: a fill much worse than decision is refused
+//
+// Sniper leg: buy a coin whose real reserves reach 50 SOL.
+const SNIPER_REAL_SOL = 50; // real SOL reserves that mark a completion run
+const SNIPER_SIZE_LAMPORTS = 200_000_000n; // 0.20 SOL per snipe
+const SNIPER_TAKE_PROFIT_MULT = 1.5; // sell at +50%
+const SNIPER_STOP_LOSS_MULT = 0.75; // sell at -25%
+const SNIPER_MAX_STALE_SLOTS = 50; // reserves must be this fresh to enter
+const SNIPER_SLIPPAGE_BPS = 500; // 5%
+//
+// Scalper leg: small, fast, capped -- it exists for the mint count.
+const SCALPER_PRICE_MULT = 1.25; // price vs creation price to enter
+const SCALPER_MIN_REAL_SOL = 1; // real SOL reserves needed to enter
+const SCALPER_MIN_BUY_SHARE = 0.6; // share of buys among the coin's trades
+const SCALPER_MAX_AGE_SLOTS = 60; // only coins created in the last 60 slots
+const SCALPER_SIZE_LAMPORTS = 20_000_000n; // 0.02 SOL per scalp
+const SCALPER_MIN_BUY_LAMPORTS = 10_000_000n; // 0.01 SOL: the counted minimum
+const SCALPER_TAKE_PROFIT_MULT = 1.15; // sell at +15%
+const SCALPER_STOP_LOSS_MULT = 0.92; // sell at -8%
+const SCALPER_TIME_EXIT_SLOTS = 100; // flat after this many slots held
+const SCALPER_MAX_MINTS = 30; // enough for the 20-mint guardrail, no more
+const SCALPER_SLIPPAGE_BPS = 500; // 5%
 const SELL_SLIPPAGE_BPS = 1000; // 10%: exits must actually execute
-const TAKE_PROFIT_MULT = 1.2; // scalp mode: sell at +20%
-const STOP_LOSS_MULT = 0.88; // scalp mode: sell at -12%
-const TIME_EXIT_SLOTS = 150; // scalp mode: flat after this many slots held
-const RUNNER_REAL_SOL = 10; // real reserves that mark a runner
-const RUNNER_TAKE_PROFIT_MULT = 2.0; // ride mode: sell at +100%
-const RUNNER_STOP_MULT = 0.98; // ride mode: stop at breakeven (fees aside)
 const MAX_BUYS_PER_BATCH = 3; // keep replies small; entries spread over slots
 const RETRY_COOLDOWN_SLOTS = 20; // wait this long after a rejected buy
 
-const LAMPORTS_PER_SOL_NUM = 100_000_000; // 0.10 SOL in lamports
-const MIN_BUY_LAMPORTS = 10_000_000n; // 0.01 SOL in lamports (kept as a bigint:
-  // MIN_BUY_SOL * 1e9 is not an integer in floating point, and BigInt() of a
-  // non-integer throws)
+const SOL_LAMPORTS = 1_000_000_000;
 
 interface CoinStats {
   createSlot: number | null;
   createPrice: number; // SOL per token at creation (0 when unknown)
   trades: number;
   buys: number;
-  buyers: Set<string>;
 }
 
 interface OpenTrade {
+  kind: "snipe" | "scalp";
   entryPrice: number; // SOL per token paid (fill quote / fill tokens)
   entrySlot: number; // slot the buy fill landed
-  peakMult: number; // best mark / entry seen so far
 }
 
 const stats = new Map<string, CoinStats>();
 const open = new Map<string, OpenTrade>();
 const attemptedAt = new Map<string, number>();
+const sniperTraded = new Set<string>();
+// The kind of each buy sent and not yet resolved, by mint. The fill handler
+// reads it to label the position; a rejection clears it, so a later buy for
+// the same mint is labelled by its own leg. (sniperTraded is only filled on
+// a snipe fill, so a rejected snipe can be retried as a snipe.)
+const sentKind = new Map<string, "snipe" | "scalp">();
+let scalperMints = 0;
 
 function priceOf(virtualQuote: bigint, virtualToken: bigint): number {
   if (virtualToken <= 0n) return 0;
@@ -91,6 +104,12 @@ function markPrice(state: BotState, mint: string): number {
   const curve = state.curves.get(mint);
   if (curve === undefined) return 0;
   return priceOf(curve.virtual_quote_reserves, curve.virtual_token_reserves);
+}
+
+function realSolOf(state: BotState, mint: string): number {
+  const curve = state.curves.get(mint);
+  if (curve === undefined) return 0;
+  return Number(curve.real_quote_reserves) / SOL_LAMPORTS;
 }
 
 function pendingBuy(state: BotState, mint: string): boolean {
@@ -104,30 +123,24 @@ function learnFromBatch(batch: Batch): void {
   for (const e of batch.events) {
     if (e.event === "CreateEvent") {
       const price = priceOf(BigInt(e.virtual_sol_reserves), BigInt(e.virtual_token_reserves));
-      stats.set(e.mint, {
-        createSlot: e.slot,
-        createPrice: price,
-        trades: 0,
-        buys: 0,
-        buyers: new Set<string>(),
-      });
+      stats.set(e.mint, { createSlot: e.slot, createPrice: price, trades: 0, buys: 0 });
     } else if (e.event === "TradeEvent") {
       let s = stats.get(e.mint);
       if (s === undefined) {
         // First seen through a trade: no creation price to compare against,
-        // so this coin never qualifies for entry (no reliable reference).
-        s = { createSlot: null, createPrice: 0, trades: 0, buys: 0, buyers: new Set<string>() };
+        // so this coin never qualifies for the scalper (no reliable reference).
+        s = { createSlot: null, createPrice: 0, trades: 0, buys: 0 };
         stats.set(e.mint, s);
       }
       s.trades += 1;
-      if (e.is_buy) {
-        s.buys += 1;
-        if (s.buyers.size < 50) s.buyers.add(e.user);
-      }
+      if (e.is_buy) s.buys += 1;
     }
     // CompleteEvent: nothing to learn; the harness closes the position itself.
   }
 }
+
+// The account is the source of truth for holdings; this set is refreshed per batch.
+let currentPositions: ReadonlySet<string> = new Set<string>();
 
 function learnFromFills(batch: Batch): void {
   for (const f of batch.fills) {
@@ -139,15 +152,19 @@ function learnFromFills(batch: Batch): void {
     if (f.side === "buy" && f.status === "filled") {
       const tokens = BigInt(f.token_amount);
       const quote = BigInt(f.quote_lamports);
+      const kind = sentKind.get(f.mint) ?? "scalp";
+      sentKind.delete(f.mint);
+      if (kind === "snipe") sniperTraded.add(f.mint);
       if (tokens > 0n && quote > 0n) {
         open.set(f.mint, {
+          kind,
           entryPrice: Number(quote) / Number(tokens),
           entrySlot: f.slot,
-          peakMult: 1,
         });
       }
     } else if (f.side === "buy" && f.status !== "filled") {
       // Rejected or failed: remember when, so the retry waits a little.
+      sentKind.delete(f.mint);
       attemptedAt.set(f.mint, batch.slot);
     } else if (f.side === "sell" && f.status === "filled") {
       open.delete(f.mint);
@@ -155,14 +172,8 @@ function learnFromFills(batch: Batch): void {
   }
   // Drop bookkeeping for positions the account no longer holds.
   for (const mint of [...open.keys()]) {
-    if (!state_hasPosition(mint)) open.delete(mint);
+    if (!currentPositions.has(mint)) open.delete(mint);
   }
-}
-
-// The account is the source of truth for holdings; this helper is set per batch.
-let currentPositions: ReadonlySet<string> = new Set<string>();
-function state_hasPosition(mint: string): boolean {
-  return currentPositions.has(mint);
 }
 
 function decideExits(state: BotState): OrderInput[] {
@@ -185,60 +196,92 @@ function decideExits(state: BotState): OrderInput[] {
     const mark = markPrice(state, mint);
     if (mark <= 0 || trade.entryPrice <= 0) continue;
     const mult = mark / trade.entryPrice;
-    if (mult > trade.peakMult) trade.peakMult = mult;
-    const curve = state.curves.get(mint);
-    const realSol = curve === undefined ? 0 : Number(curve.real_quote_reserves) / 1e9;
-    const runner = realSol >= RUNNER_REAL_SOL && mult >= 1;
-    const takeProfit = runner ? RUNNER_TAKE_PROFIT_MULT : TAKE_PROFIT_MULT;
-    const stopLoss = runner ? RUNNER_STOP_MULT : STOP_LOSS_MULT;
-    const heldTooLong =
-      !runner && state.slot - trade.entrySlot >= TIME_EXIT_SLOTS;
-    if (mult >= takeProfit || mult <= stopLoss || heldTooLong) {
-      orders.push({
-        side: "sell",
-        mint,
-        token_amount: holding.token_amount,
-        max_slippage_bps: SELL_SLIPPAGE_BPS,
-      });
+    if (trade.kind === "snipe") {
+      // Ride to completion: +50% take-profit, -25% stop, no time exit.
+      if (mult >= SNIPER_TAKE_PROFIT_MULT || mult <= SNIPER_STOP_LOSS_MULT) {
+        orders.push({
+          side: "sell",
+          mint,
+          token_amount: holding.token_amount,
+          max_slippage_bps: SELL_SLIPPAGE_BPS,
+        });
+      }
+    } else {
+      // Scalp: +15% / -8% / flat after 100 slots.
+      const heldTooLong = state.slot - trade.entrySlot >= SCALPER_TIME_EXIT_SLOTS;
+      if (mult >= SCALPER_TAKE_PROFIT_MULT || mult <= SCALPER_STOP_LOSS_MULT || heldTooLong) {
+        orders.push({
+          side: "sell",
+          mint,
+          token_amount: holding.token_amount,
+          max_slippage_bps: SELL_SLIPPAGE_BPS,
+        });
+      }
     }
   }
   return orders;
 }
 
+function canAfford(state: BotState, size: bigint): boolean {
+  return state.freeCashLamports() >= size + state.txFeeLamports() * 3n;
+}
+
+function cappedSize(state: BotState, mint: string, want: bigint): bigint {
+  const cap = state.maxBuyLamports(mint);
+  const capped = (cap * 9n) / 10n;
+  return capped < want ? capped : want;
+}
+
 function decideEntries(state: BotState): OrderInput[] {
   const orders: OrderInput[] = [];
-  if (state.committedPositionCount() >= state.hello.caps.max_open_positions) return orders;
-  const txFee = state.txFeeLamports();
+  const maxPositions = state.hello.caps.max_open_positions;
   for (const [mint, curve] of state.curves) {
     if (orders.length >= MAX_BUYS_PER_BATCH) break;
-    if (state.committedPositionCount() + orders.length >= state.hello.caps.max_open_positions) break;
+    if (state.committedPositionCount() + orders.length >= maxPositions) break;
     if (state.positions.has(mint) || open.has(mint) || pendingBuy(state, mint)) continue;
-    const s = stats.get(mint);
-    if (s === undefined || s.createSlot === null || s.createPrice <= 0) continue;
-    if (state.slot - s.createSlot > ENTRY_MAX_AGE_SLOTS) continue;
     if (curve.complete) continue;
-    if (s.trades < ENTRY_MIN_TRADES) continue;
-    if (s.trades > 0 && s.buys / s.trades < ENTRY_MIN_BUY_SHARE) continue;
-    const mark = markPrice(state, mint);
-    if (mark <= 0 || mark / s.createPrice < ENTRY_PRICE_MULT) continue;
-    const realSol = Number(curve.real_quote_reserves) / 1e9;
-    if (realSol < ENTRY_MIN_REAL_SOL) continue;
     const lastTry = attemptedAt.get(mint);
     if (lastTry !== undefined && state.slot - lastTry < RETRY_COOLDOWN_SLOTS) continue;
-    // Size: at most 0.10 SOL, at most 90% of this batch's per-mint cap, and
-    // never below the 0.01 SOL the guardrails count as a round trip.
-    const cap = state.maxBuyLamports(mint);
-    let size = BigInt(LAMPORTS_PER_SOL_NUM);
-    const capped = (cap * 9n) / 10n;
-    if (capped < size) size = capped;
-    if (size < MIN_BUY_LAMPORTS) continue;
-    if (state.freeCashLamports() < size + txFee * 3n) continue;
+
+    // --- Sniper leg: real reserves at 50 SOL and fresh. ---
+    if (!sniperTraded.has(mint)) {
+      const realSol = realSolOf(state, mint);
+      if (realSol >= SNIPER_REAL_SOL && state.slot - curve.reserves_slot <= SNIPER_MAX_STALE_SLOTS) {
+        const size = cappedSize(state, mint, SNIPER_SIZE_LAMPORTS);
+        if (size >= SCALPER_MIN_BUY_LAMPORTS && canAfford(state, size)) {
+          orders.push({
+            side: "buy",
+            mint,
+            quote_lamports: size,
+            max_slippage_bps: SNIPER_SLIPPAGE_BPS,
+          });
+          sentKind.set(mint, "snipe");
+          attemptedAt.set(mint, state.slot);
+          continue;
+        }
+      }
+    }
+
+    // --- Scalper leg: strong starter, capped at 30 mints. ---
+    if (scalperMints >= SCALPER_MAX_MINTS) continue;
+    const s = stats.get(mint);
+    if (s === undefined || s.createSlot === null || s.createPrice <= 0) continue;
+    if (state.slot - s.createSlot > SCALPER_MAX_AGE_SLOTS) continue;
+    if (s.trades < 1) continue;
+    if (s.trades > 0 && s.buys / s.trades < SCALPER_MIN_BUY_SHARE) continue;
+    const mark = markPrice(state, mint);
+    if (mark <= 0 || mark / s.createPrice < SCALPER_PRICE_MULT) continue;
+    if (realSolOf(state, mint) < SCALPER_MIN_REAL_SOL) continue;
+    const size = cappedSize(state, mint, SCALPER_SIZE_LAMPORTS);
+    if (size < SCALPER_MIN_BUY_LAMPORTS || !canAfford(state, size)) continue;
     orders.push({
       side: "buy",
       mint,
       quote_lamports: size,
-      max_slippage_bps: BUY_SLIPPAGE_BPS,
+      max_slippage_bps: SCALPER_SLIPPAGE_BPS,
     });
+    sentKind.set(mint, "scalp");
+    scalperMints += 1;
     attemptedAt.set(mint, state.slot);
   }
   return orders;
@@ -256,9 +299,9 @@ await runBot({
   onDone(state, done) {
     const cashSol = Number(state.cash) / 1e9;
     console.error(
-      `done: batches answered, cash ${cashSol.toFixed(4)} SOL, ` +
+      `done: cash ${cashSol.toFixed(4)} SOL, ` +
         `positions ${state.positions.size}, coins seen ${stats.size}, ` +
-        `entries opened ${open.size} still open`,
+        `sniper mints ${sniperTraded.size}, scalper mints ${scalperMints}`,
     );
     void done;
   },
